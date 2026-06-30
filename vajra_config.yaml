@@ -1,0 +1,217 @@
+# =============================================================================
+# VAJRA — Cross-Instrument Pin-Risk / Gamma-Explosion Engine
+# Single source of truth (spec §12). Defaults below are the spec defaults verbatim;
+# anything added beyond §12 is grouped under clearly-labelled sections.
+# =============================================================================
+
+schema_version: "1.0.0"
+
+# --- §3 Universe -------------------------------------------------------------
+universe:
+  # ALL constituents shown across the three NSE factsheets (operator-extended from
+  # the spec's default 10 to every stock in the PDFs = 20 unique). Tracking is
+  # universe-wide; execution stays NIFTY-only.
+  indices: [NIFTY, BANKNIFTY, FINNIFTY]
+  stocks:  [HDFCBANK, ICICIBANK, RELIANCE, BHARTIARTL, LT, INFY, TCS, SBIN, AXISBANK, KOTAKBANK, ITC,
+            FEDERALBNK, INDUSINDBK, AUBANK, BANKBARODA, IDFCFIRSTB,
+            BAJFINANCE, BSE, SHRIRAMFIN, BAJAJFINSV, SBILIFE]
+  refresh_weights_from: nifty_weights.csv        # updated on rebalance; NOT hard-coded (§3)
+  # Index betas vs NIFTY (1Y) — sourced from NSE factsheets 2026-05-29; informational/context.
+  index_beta:
+    NIFTY: 1.00
+    BANKNIFTY: 1.13
+    FINNIFTY: 1.18
+
+# --- §4.1 Chain --------------------------------------------------------------
+chain:
+  strikes_each_side: 6                            # ATM ± N strikes (CE & PE)
+
+# --- §5.1/§5.3 Strike steps (NIFTY=50; others resolved from the live chain) --
+strike_step:
+  NIFTY: 50
+  BANKNIFTY: 100
+  FINNIFTY: 50
+  resolve_from_chain: true                        # stocks (and any override) inferred from chain spacing
+
+# --- §5.5 Basis monitor ------------------------------------------------------
+basis:
+  ewma_halflife_min: 5
+  abrupt_k: 2.5
+  noise_floor_pts: 1.0
+  signal_weight_decay: { full_until: "12:30", near_zero_after: "14:00" }
+  # §5.5 time-weighting applied behaviorally: an ABRUPT basis move only triggers
+  # the reversal-watch freeze while basis_signal_weight(t) >= this floor. The
+  # decaying weight drops below 0.5 ~13:15, so late convergence-driven abrupts do
+  # not freeze entries (basis is near-useless near the close).
+  reversal_weight_floor: 0.5
+
+# --- §5.3 Trigger band -------------------------------------------------------
+trigger:
+  pad_floor: 0.10
+  level_round_step: 5
+  itm_depth_strikes: 1
+
+# --- Entry timing (operator rule: ANTICIPATE the breach) ---------------------
+# Fire when NIFTY spot comes within proximity_pts of a HELD upper/lower level, in
+# that direction (approaching upper -> CE, approaching lower -> PE) — BEFORE it
+# breaches, to buy the option cheap ahead of the gamma explosion. Enter on EVERY
+# such approach; the cross-instrument confluence is screamed + logged, not gated.
+entry:
+  proximity_pts: 7
+  # NOTE: there is NO opposite-side veto. We enter on EVERY approach (operator rule);
+  # the opposite-side pull is only SCREAMED + LOGGED via the confluence verdict.
+  strong_pull: 0.35               # weighted same-side pull at/above which the confluence reads STRONG (§5.6, display)
+
+# --- §5.4 Freshness / recalc (FIXED 30-min interval — operator rule) ---------
+# Pre-open: levels SEEDED from the prev-day close. First intraday recompute at calc_start
+# (09:20), then re-anchor every hold_min_secs (30 min); held in between, plus a recompute
+# after every exit. (The earlier consolidation/flat-detection model was replaced.)
+freshness:
+  hold_min_secs: 1800             # NIFTY (execution instrument): recompute U/L at 09:20, then every 30 minutes
+  # Sisters/stocks re-anchor on a SHORTER cadence so their pin-risk levels stay current for the
+  # cross-instrument confluence/lean — a breach against a 30-min-stale sister level is not predictive.
+  # Operator rule: "not noisy but very predictive" -> 3 min (stable enough to mean something, fresh
+  # enough to anticipate). NIFTY keeps the 30-min rule above (its level drives trades).
+  sister_hold_min_secs: 180       # non-NIFTY re-anchor interval = 3 min
+  retry_secs: 30                  # while a re-anchor keeps FAILING (feed gap), retry on this short cadence (not every round, not 30 min)
+  linger_band_pct: 0.05           # proximity band for the per-instrument APPROACH state (§5.7)
+
+# --- §5.6 Decision-maker -----------------------------------------------------
+decision:
+  w_self: 1.0
+  w_bloc: 0.35
+  bias_ewma_halflife_min: 3
+  # NOTE (spec §12): the two thresholds below are marked <calibrate_on_tape>.
+  # They are PROVISIONAL placeholders so the engine can run and record tape.
+  # They are NOT silently hard-coded inside the engine — the engine reads them
+  # from here, writes a THRESHOLDS_PROVISIONAL event into event_tape at startup
+  # (with the values + thresholds_calibrated flag), and the active threshold is
+  # carried on every decision_tape row's `bias_threshold` column. Operator sets
+  # the real values from replay.py analysis of recorded tape, then flips
+  # thresholds_calibrated: true (which suppresses the provisional event).
+  bias_threshold: 0.25            # PROVISIONAL — calibrate on recorded tape
+  bias_threshold_lead: 0.55       # PROVISIONAL, higher — calibrate on recorded tape
+  thresholds_calibrated: false
+  divergence_penalty: 0.5
+  reversal_cooldown_min: 2
+
+# --- §5.7 Breach + continuation ---------------------------------------------
+continuation:
+  break_buffer_pct: 0.03
+  confirm_secs: 120
+  confirm_points_pct: 0.10
+  confirm_vol_mult: 1.2
+  vol_window: 10                  # rolling-volume window for the per-instrument activity ratio
+
+# --- §6 Routing --------------------------------------------------------------
+routing:
+  routing_mode: CONFIRM           # CONFIRM | LEAD
+  # Operator override of the spec default 'observe': the paper engine must generate
+  # trade decisions EVERY session (never sit silent on non-expiry days). 'trade_small'
+  # = take paper trades at reduced size off expiry; conviction/size still scale up
+  # into the expiry session (§8.4). Set 'off' only to fully mute.
+  nonexpiry_mode: trade_small     # observe | trade_small | off
+
+# --- §7 Execution ------------------------------------------------------------
+execution:
+  strikes: ATM_or_1ITM
+  # VAJRA is a PAPER engine: it ALWAYS takes its trades into the tape/logs (order_tape)
+  # so the human operator can act on them. LIVE_ORDERS is ONLY the gate for ALSO routing
+  # those orders to ICICI Breeze — it stays false because the human executes on ICICI
+  # manually. Turning this on is NOT part of normal operation; paper trading is never off.
+  LIVE_ORDERS: false
+  lot_size: 65                    # NIFTY lot = 65 quantity (broker-confirmed, matches MYTHOS)
+  starting_capital: 100000        # Rs 1,00,000; resets each trading day
+  deploy_full_capital: true       # enter EVERY trade with ALL capital in hand: lots = capital/(premium*65)
+  # Exit = trailing stop that books a MINIMUM profit then ratchets up to capture the max (§7).
+  min_profit_pct: 0.07            # book at least 7% of the entry premium (operator rule)
+  trail_activate_pct: 0.10        # the +7% floor arms once the peak reaches entry +10% (operator rule)
+  trail_give_pct: 0.06            # then trail 6% below the running peak to book the maximum
+  hard_sl_pct: 0.12               # hard stop: exit if premium falls 12% below entry (only exit before the trail arms)
+  # Minimum entry premium (operator rule): do NOT trade if the ATM option is too THIN.
+  min_premium_nonexpiry: 45       # non-expiry day: skip the entry if premium < 45
+  min_premium_expiry: 30          # expiry day: skip the entry if premium < 30
+  # Post-stop COOLDOWN (operator rule): after a hard-stop (SL_HIT) loss, take NO new trade for this
+  # many seconds. Breaks the same-strike re-entry death-spiral (a stop then an instant re-buy of the
+  # same level while spot has not moved). Deliberately relaxes the "enter on EVERY approach" rule.
+  post_stop_cooldown_secs: 660    # 11 minutes (operator-chosen) — after a hard-stop (SL_HIT) loss
+  # After a PROFITABLE exit, also wait this long before the next trade — SILENTLY (no event/banner).
+  # Fresh levels are recomputed right after the profit AND again when this window ends.
+  post_profit_cooldown_secs: 120  # 2 minutes (operator rule)
+  default_qty_lots: 1             # fallback only if full-capital sizing is unavailable
+  flatten_before: "15:25"         # flatten before the closing-window average period (§7/§8)
+  caution_after: "14:30"          # raise slippage/liquidity caution late session (§8.3)
+
+# --- §4.3 Expiry mapping + holiday calendar ---------------------------------
+expiry:
+  weekly_weekday: TUE             # NIFTY weekly options & futures expire Tuesday (§4.3)
+  shift_if_holiday_to: prev_trading_day   # Tuesday holiday -> Monday (the day before)
+  session_open: "09:15"
+  session_close: "15:30"
+  calc_start: "09:20"             # first INTRADAY recompute at 09:20 (pre-open levels are seeded from prev-day close)
+  trade_start: "09:21"            # do NOT take a trade before this (operator rule; moved 09:30 -> 09:21)
+  # NSE trading holidays. OPERATOR MUST verify against the official NSE circular each year.
+  # The expiry-resolution logic is calendar-driven; tests inject their own calendar (§11.4).
+  # A WRONG holiday silently mis-resolves expiry/basis-mode/chain, so until these are confirmed
+  # against the official NSE 2026 circular, holidays_verified stays false and the engine emits a
+  # loud HOLIDAYS_UNVERIFIED warning at startup (mirrors thresholds_calibrated). Flip to true ONLY
+  # after replacing every '(verify)' entry with the official date.
+  holidays_verified: false
+  holidays_2026:
+    - 2026-01-26   # Republic Day
+    - 2026-03-04   # Holi (illustrative — verify NSE circular)
+    - 2026-03-21   # (verify)
+    - 2026-04-01   # (verify)
+    - 2026-04-03   # Good Friday (fixed rule: Friday before Easter 2026-04-05)
+    - 2026-04-14   # Dr. Ambedkar Jayanti (verify NSE circular)
+    - 2026-05-01   # Maharashtra Day
+    - 2026-08-15   # Independence Day
+    - 2026-10-02   # Gandhi Jayanti
+    - 2026-11-09   # (Diwali area — verify)
+    - 2026-12-25   # Christmas
+
+# --- §9 Tape -----------------------------------------------------------------
+tape:
+  root_dir: tapes                 # partitioned by trade date: tapes/<YYYY-MM-DD>/<tape>.parquet
+  format: parquet                 # parquet preferred; event_tape is jsonl (§9.7)
+  flush_interval_secs: 5          # columnar flush cadence (jsonl sidecar is written immediately)
+
+# --- Feed (§4) ---------------------------------------------------------------
+feed:
+  mode: live                      # live | replay | synthetic | real
+  # 'real' replays a REAL recorded MYTHOS session (vajra/data/real_session_<date>.jsonl).
+  real_round_stride: 2            # use every Nth recorded frame (1 = full ~10s cadence)
+  real_session_date: "2026-06-16" # which recorded day to replay (override with --date)
+  poll_interval_secs: 0.25        # engine round cadence (4x/sec) — fast live refresh + tighter stops
+  vix_decimal_shift_fix: true     # inherited Breeze fix: 0.25 -> 25.0 (×100) normalization (§0.7)
+
+# --- Server / dashboard (localhost; NOT 8765 — MYTHOS owns 8765) -------------
+server:
+  host: 127.0.0.1
+  port: 8766
+  enable: true
+
+# --- Broker session (BreezeConnect) -----------------------------------------
+# Secrets live in vajra/credentials.py (API_KEY / API_SECRET / SESSION_KEY) —
+# same mechanism as MYTHOS. NEVER put secrets in this yaml. The *_env keys below
+# are only a fallback used if the credentials.py constant is left blank.
+breeze:
+  api_key_env: BREEZE_API_KEY
+  api_secret_env: BREEZE_API_SECRET
+  session_token_env: BREEZE_SESSION_TOKEN
+  reconnect_max_retries: 5
+  reconnect_backoff_secs: 2
+  # Heavyweight stock codes are resolved at runtime via breeze.get_names(), with
+  # these VERIFIED fallbacks (carried from MYTHOS's live scrip_cache.json, dated
+  # 2026-06) used if get_names is broken upstream. Refresh after a rebalance.
+  isec_override:
+    HDFCBANK: HDFBAN
+    ICICIBANK: ICIBAN
+    RELIANCE: RELIND
+    BHARTIARTL: BHAAIR
+    LT: LARTOU
+    INFY: INFTEC
+    SBIN: STABAN
+    AXISBANK: AXIBAN
+    KOTAKBANK: KOTMAH
+    ITC: ITC
